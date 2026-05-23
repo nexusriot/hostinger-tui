@@ -199,9 +199,10 @@ type Model struct {
 	views list.Model
 
 	// template picker
-	templatePicker  list.Model
-	templates       []hostinger.Template
-	templatesLoaded bool
+	templatePicker     list.Model
+	templates          []hostinger.Template
+	templatesLoaded    bool
+	pendingOpenPicker  bool // set by recreate flow; open picker when templates arrive
 
 	// data-center lookup cache (id → DataCenter)
 	dcByID            map[int]hostinger.DataCenter
@@ -886,8 +887,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.templates = msg.list
 		m.busy = false
 		m.populateTemplatePicker()
-		// If we were waiting for templates to open the picker, do it now.
-		if m.screen == screenActionMenu || m.screen == screenList || m.screen == screenDetails {
+		// Only open the picker if the recreate flow explicitly requested it.
+		if m.pendingOpenPicker {
+			m.pendingOpenPicker = false
 			m.prevScrn = m.screen
 			m.screen = screenTemplatePicker
 		}
@@ -1489,8 +1491,9 @@ func (m *Model) runMenuItem(key string) []tea.Cmd {
 			m.screen = screenTemplatePicker
 			return nil
 		}
-		// Templates not loaded yet — fetch them; Update() will open the
-		// picker once templatesMsg arrives.
+		// Templates not yet loaded — fetch them; Update() will open the
+		// picker once templatesMsg arrives (via pendingOpenPicker flag).
+		m.pendingOpenPicker = true
 		m.busy = true
 		return []tea.Cmd{m.loadTemplatesCmd()}
 	case "set-password":
