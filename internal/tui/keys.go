@@ -3,29 +3,29 @@ package tui
 import "github.com/charmbracelet/bubbles/key"
 
 type keyMap struct {
-	Quit        key.Binding
-	Refresh     key.Binding
-	Start       key.Binding
-	Stop        key.Binding
-	Restart     key.Binding
-	SSH         key.Binding
-	Details     key.Binding
-	Back        key.Binding
-	Actions     key.Binding // open action menu
-	Snapshots   key.Binding
-	Backups     key.Binding
-	Metrics     key.Binding
-	ToggleAuto  key.Binding // toggle auto-refresh
-	ToggleRaw   key.Binding // toggle raw JSON in details
-	YankIP      key.Binding
-	YankID      key.Binding
-	SSHOpts     key.Binding // edit per-VM ssh override
-	Views       key.Binding // saved views menu
-	SaveView    key.Binding // save current filter as a view
-	Confirm     key.Binding
-	Cancel      key.Binding
-	Up          key.Binding
-	Down        key.Binding
+	Quit       key.Binding
+	Refresh    key.Binding
+	Start      key.Binding
+	Stop       key.Binding
+	Restart    key.Binding
+	SSH        key.Binding
+	Details    key.Binding
+	Back       key.Binding
+	Actions    key.Binding // open action menu
+	Snapshots  key.Binding
+	Backups    key.Binding
+	Metrics    key.Binding
+	ToggleAuto key.Binding // toggle auto-refresh
+	ToggleRaw  key.Binding // toggle raw JSON in details
+	YankIP     key.Binding
+	YankID     key.Binding
+	SSHOpts    key.Binding // edit per-VM ssh override
+	Views      key.Binding // saved views menu
+	SaveView   key.Binding // save current filter as a view
+	Confirm    key.Binding
+	Cancel     key.Binding
+	Up         key.Binding
+	Down       key.Binding
 }
 
 func defaultKeys() keyMap {

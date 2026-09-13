@@ -54,7 +54,13 @@ type dockerLogsMsg struct {
 	lines   []string
 }
 
-type tickMsg time.Time
+// tickMsg carries the generation of the ticker that produced it. Ticks from a
+// superseded generation are dropped, so toggling auto-refresh off and on can
+// never leave two self-rearming tickers running.
+type tickMsg struct {
+	t   time.Time
+	gen int
+}
 
 type statusMsg string
 
@@ -76,4 +82,31 @@ type pubKeysMsg struct{ list []hostinger.PublicKey }
 type billingMsg struct {
 	subs    []hostinger.Subscription
 	methods []hostinger.PaymentMethod
+}
+
+type postInstallMsg struct{ list []hostinger.PostInstallScript }
+
+type monarxMsg struct {
+	vmID   string
+	status hostinger.MonarxStatus
+}
+
+type catalogMsg struct{ list []hostinger.CatalogItem }
+
+type domainsMsg struct{ list []hostinger.Domain }
+
+type domainDetailMsg struct{ detail hostinger.DomainDetail }
+
+type availabilityMsg struct {
+	list []hostinger.DomainAvailability
+}
+
+type dnsMsg struct {
+	domain string
+	list   []hostinger.DNSRecord
+}
+
+type dnsSnapsMsg struct {
+	domain string
+	list   []hostinger.DNSSnapshot
 }

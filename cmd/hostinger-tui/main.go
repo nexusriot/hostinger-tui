@@ -15,7 +15,17 @@ import (
 
 func main() {
 	cfgPathFlag := flag.String("config", "", "Path to config.json (default: ~/.config/hostinger-tui/config.json)")
+	setToken := flag.String("set-token", "", "Store the given API token in the OS keyring and exit")
 	flag.Parse()
+
+	if *setToken != "" {
+		if err := config.StoreToken(*setToken); err != nil {
+			fmt.Fprintln(os.Stderr, "failed to store token in keyring:", err)
+			os.Exit(1)
+		}
+		fmt.Println("API token stored in OS keyring.")
+		return
+	}
 
 	cfgPath := *cfgPathFlag
 	if cfgPath == "" {
@@ -36,6 +46,9 @@ func main() {
 		}
 		cfg = c
 	}
+	// Remember what the file itself holds, so that saving settings later never
+	// spills an env/keyring token into config.json.
+	fileToken := cfg.API.Token
 
 	// ENV overrides config
 	if t := os.Getenv("HAPI_API_TOKEN"); t != "" {
@@ -56,8 +69,13 @@ func main() {
 		cfg.SSH.User = "root"
 	}
 
+	// Last resort: the OS keyring (set with `hostinger-tui -set-token <token>`).
 	if cfg.API.Token == "" {
-		fmt.Fprintln(os.Stderr, "missing API token. Set HAPI_API_TOKEN or put it in ~/.config/hostinger-tui/config.json")
+		cfg.API.Token = config.TokenFromKeyring()
+	}
+
+	if cfg.API.Token == "" {
+		fmt.Fprintln(os.Stderr, "missing API token. Set HAPI_API_TOKEN, store it with `hostinger-tui -set-token <token>`, or put it in ~/.config/hostinger-tui/config.json")
 		os.Exit(2)
 	}
 
@@ -68,8 +86,9 @@ func main() {
 	})
 
 	m := tui.NewModel(api, tui.Options{
-		Cfg:     cfg,
-		CfgPath: cfgPath,
+		Cfg:       cfg,
+		CfgPath:   cfgPath,
+		FileToken: fileToken,
 	})
 
 	p := tea.NewProgram(m, tea.WithAltScreen())

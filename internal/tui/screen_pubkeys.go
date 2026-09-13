@@ -88,7 +88,7 @@ func (m *Model) updatePKForm(msg tea.Msg) []tea.Cmd {
 			api := m.api
 			m.busy = true
 			return []tea.Cmd{
-				func() tea.Msg {
+				mutateThen(func() tea.Msg {
 					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					defer cancel()
 					if _, err := api.CreatePublicKey(ctx, name, key); err != nil {
@@ -96,7 +96,7 @@ func (m *Model) updatePKForm(msg tea.Msg) []tea.Cmd {
 					}
 					return statusMsg("public key added: " + name)
 				},
-				m.loadPubKeysCmd(),
+					m.loadPubKeysCmd()),
 			}
 		}
 	}

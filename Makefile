@@ -17,13 +17,13 @@
 # Debian packages (.deb via dpkg-deb, mirrors build-deb.sh):
 #   deb-amd64  deb-arm64  deb-armhf   ->  build/<pkg>.deb
 #
-# Override version:   make debs VERSION=0.0.2
+# Override version:   make debs VERSION=0.2.1
 # ---------------------------------------------------------------------------
 
 APP        := hostinger-tui
 PKG        := ./cmd/hostinger-tui
 GO         ?= go
-VERSION    ?= 0.1.0
+VERSION    ?= 0.2.0
 LDFLAGS    ?= -s -w
 BUILD_DIR  := build
 DIST_DIR   := dist

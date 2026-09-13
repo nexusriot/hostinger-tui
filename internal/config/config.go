@@ -10,19 +10,18 @@ const AppName = "hostinger-tui"
 
 // SSHOpts is shared between the global SSH section and per-VM overrides.
 type SSHOpts struct {
-	User       string `json:"user,omitempty"`
-	Port       int    `json:"port,omitempty"`
-	IdentityFile string `json:"identity_file,omitempty"`
-	JumpHost   string `json:"jump_host,omitempty"`  // -J value
-	UseMosh    bool   `json:"use_mosh,omitempty"`
-	ExtraArgs  []string `json:"extra_args,omitempty"`
+	User         string   `json:"user,omitempty"`
+	Port         int      `json:"port,omitempty"`
+	IdentityFile string   `json:"identity_file,omitempty"`
+	JumpHost     string   `json:"jump_host,omitempty"` // -J value
+	UseMosh      bool     `json:"use_mosh,omitempty"`
+	ExtraArgs    []string `json:"extra_args,omitempty"`
 }
 
 // SavedView is a named filter the user can recall in the list screen.
 type SavedView struct {
 	Name   string `json:"name"`
 	Filter string `json:"filter"`
-	Sort   string `json:"sort,omitempty"`   // name|status|ip
 }
 
 type AppConfig struct {

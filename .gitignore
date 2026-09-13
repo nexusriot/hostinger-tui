@@ -1,4 +1,16 @@
 .idea/
-build/
-dist/
-hostinger-tui
+.vscode/
+
+# Build output
+/build/
+/dist/
+
+# Binaries produced in the repo root (build-deb.sh, `go build` with no -o).
+# Must stay anchored: an unanchored `hostinger-tui` also matches the
+# cmd/hostinger-tui/ source directory.
+/hostinger-tui
+/hostinger-tui.exe
+
+# Go test artifacts
+*.test
+*.out

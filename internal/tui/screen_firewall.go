@@ -91,12 +91,35 @@ func (m *Model) updateFirewallRules(msg tea.Msg) []tea.Cmd {
 			}
 		case "n":
 			m.addingFWRule = true
+			m.editingFWRuleID = 0
 			m.fwRuleFocus = 0
 			for i := range m.fwRuleInputs {
 				m.fwRuleInputs[i].SetValue("")
 				m.fwRuleInputs[i].Blur()
 			}
 			m.fwRuleInputs[0].Focus()
+		case "e":
+			if m.firewallRuleIdx < len(m.selFirewall.Rules) {
+				r := m.selFirewall.Rules[m.firewallRuleIdx]
+				m.addingFWRule = true
+				m.editingFWRuleID = r.ID
+				m.fwRuleFocus = 0
+				for i := range m.fwRuleInputs {
+					m.fwRuleInputs[i].Blur()
+				}
+				m.fwRuleInputs[0].SetValue(r.Protocol)
+				m.fwRuleInputs[1].SetValue(r.Port)
+				m.fwRuleInputs[2].SetValue(r.Source)
+				m.fwRuleInputs[3].SetValue(r.SourceDetail)
+				m.fwRuleInputs[0].Focus()
+			}
+		case "S":
+			if m.current.ID == "" {
+				m.lastErr = fmtErr("open this firewall from a VM's action menu to sync it")
+				return nil
+			}
+			m.gotoConfirm(confirmSyncFirewall,
+				fmt.Sprintf("Sync firewall %q to %s now?", m.selFirewall.Name, m.current.Hostname))
 		case "d":
 			if m.firewallRuleIdx < len(m.selFirewall.Rules) {
 				r := m.selFirewall.Rules[m.firewallRuleIdx]
@@ -142,18 +165,28 @@ func (m *Model) updateFWRuleForm(msg tea.Msg) []tea.Cmd {
 			m.addingFWRule = false
 			m.fwRuleInputs[m.fwRuleFocus].Blur()
 			fwID := m.selFirewall.ID
+			ruleID := m.editingFWRuleID
 			api := m.api
 			m.busy = true
 			return []tea.Cmd{
-				func() tea.Msg {
+				mutateThen(func() tea.Msg {
 					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					defer cancel()
-					if _, err := api.CreateFirewallRule(ctx, fwID, protocol, port, source, detail); err != nil {
+					var err error
+					if ruleID > 0 {
+						_, err = api.UpdateFirewallRule(ctx, fwID, ruleID, protocol, port, source, detail)
+					} else {
+						_, err = api.CreateFirewallRule(ctx, fwID, protocol, port, source, detail)
+					}
+					if err != nil {
 						return errMsg{err: err}
+					}
+					if ruleID > 0 {
+						return statusMsg("rule updated")
 					}
 					return statusMsg("rule added")
 				},
-				m.loadFirewallDetailCmd(fwID),
+					m.loadFirewallDetailCmd(fwID)),
 			}
 		}
 	}
@@ -169,17 +202,21 @@ func (m Model) viewFirewallRules() string {
 
 	if m.addingFWRule {
 		labels := []string{
-			"Protocol  (tcp / udp / icmp)",
+			"Protocol  (TCP / UDP / ICMP / SSH / HTTP / HTTPS / MySQL / any)",
 			"Port      (22 / 80-443 / any)",
-			"Source    (anywhere / ipv4 / ipv6)",
-			"Source detail  (CIDR, leave blank for anywhere)",
+			"Source    (anywhere / custom)",
+			"Source detail  (CIDR e.g. 1.2.3.0/24, blank = anywhere)",
+		}
+		heading := "─── Add rule ───"
+		if m.editingFWRuleID > 0 {
+			heading = "─── Edit rule ───"
 		}
 		var rows []string
 		for i, l := range labels {
 			rows = append(rows, m.styles.Label.Render(l)+" "+m.fwRuleInputs[i].View())
 		}
 		return m.styles.Box.Width(w).Render(
-			title + "\n\n" + m.styles.Hint.Render("─── Add rule ───") + "\n" +
+			title + "\n\n" + m.styles.Hint.Render(heading) + "\n" +
 				strings.Join(rows, "\n"))
 	}
 

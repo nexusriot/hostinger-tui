@@ -25,9 +25,9 @@ type VM struct {
 	DataCenterID int
 	Region       string // resolved data-center label, optional
 
-	VCPU      int
-	RAMMB     int
-	DiskMB    int
+	VCPU        int
+	RAMMB       int
+	DiskMB      int
 	BandwidthMB int
 
 	NS1 string
@@ -65,14 +65,22 @@ type Backup struct {
 
 // Metrics aggregates the latest values from the time-bucketed API response.
 type Metrics struct {
-	CPUPercent      float64 // 0-100
-	RAMBytes        int64
-	DiskBytes       int64
-	IncomingBytes   int64 // last bucket
-	OutgoingBytes   int64
-	UptimeMS        int64
-	LastSampleAt    time.Time
-	Raw             map[string]any
+	CPUPercent    float64 // 0-100
+	RAMBytes      int64
+	DiskBytes     int64
+	IncomingBytes int64 // last bucket
+	OutgoingBytes int64
+	UptimeMS      int64
+	LastSampleAt  time.Time
+
+	// Full time-ordered series for each metric, for sparkline rendering.
+	CPUSeries    []MetricPoint
+	RAMSeries    []MetricPoint
+	DiskSeries   []MetricPoint
+	NetInSeries  []MetricPoint
+	NetOutSeries []MetricPoint
+
+	Raw map[string]any
 }
 
 type Template struct {
@@ -160,12 +168,12 @@ type DockerProject struct {
 
 // DockerContainer mirrors VPS.V1.Docker.ContainerResource.
 type DockerContainer struct {
-	Name    string
-	Image   string
-	State   string // "running" | "exited" | "paused"
-	Status  string // human description e.g. "Up 2 hours"
-	Ports   []string
-	Raw     map[string]any
+	Name   string
+	Image  string
+	State  string // "running" | "exited" | "paused"
+	Status string // human description e.g. "Up 2 hours"
+	Ports  []string
+	Raw    map[string]any
 }
 
 // PaymentMethod mirrors Billing.V1.PaymentMethods.PaymentMethodResource.

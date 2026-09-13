@@ -34,7 +34,7 @@ func (m *Model) updateBilling(msg tea.Msg) []tea.Cmd {
 				sub := m.subscriptions[m.billingIdx]
 				api := m.api
 				m.busy = true
-				return []tea.Cmd{func() tea.Msg {
+				return []tea.Cmd{mutateThen(func() tea.Msg {
 					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					defer cancel()
 					var err error
@@ -51,7 +51,21 @@ func (m *Model) updateBilling(msg tea.Msg) []tea.Cmd {
 						action = "disabled"
 					}
 					return statusMsg("auto-renewal " + action + " for " + sub.Name)
-				}, m.loadBillingCmd()}
+				}, m.loadBillingCmd())}
+			}
+		case "m":
+			if m.billingTab == 1 && m.billingIdx < len(m.paymentMethods) {
+				pm := m.paymentMethods[m.billingIdx]
+				if !pm.IsDefault {
+					m.gotoConfirm(confirmDefaultPayment,
+						fmt.Sprintf("Make %q (%s) the default payment method?", pm.Name, pm.Identifier))
+				}
+			}
+		case "D":
+			if m.billingTab == 1 && m.billingIdx < len(m.paymentMethods) {
+				pm := m.paymentMethods[m.billingIdx]
+				m.gotoConfirm(confirmDeletePayment,
+					fmt.Sprintf("Delete payment method %q (%s)?", pm.Name, pm.Identifier))
 			}
 		}
 	}

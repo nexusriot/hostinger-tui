@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -45,11 +46,10 @@ func NewClient(cfg Config) *Client {
 }
 
 func (c *Client) ListVMs(ctx context.Context) ([]VM, error) {
-	var anyResp any
-	if err := c.do(ctx, http.MethodGet, "/api/vps/v1/virtual-machines", nil, &anyResp); err != nil {
+	items, err := c.listPaged(ctx, "/api/vps/v1/virtual-machines")
+	if err != nil {
 		return nil, err
 	}
-	items := extractItems(anyResp)
 	vms := make([]VM, 0, len(items))
 	for _, it := range items {
 		vms = append(vms, decodeVM(it))
@@ -246,11 +246,10 @@ func (c *Client) GetAction(ctx context.Context, vmID string, actionID int) (Acti
 }
 
 func (c *Client) ListActions(ctx context.Context, vmID string) ([]ActionRecord, error) {
-	var anyResp any
-	if err := c.do(ctx, http.MethodGet, "/api/vps/v1/virtual-machines/"+vmID+"/actions", nil, &anyResp); err != nil {
+	items, err := c.listPaged(ctx, "/api/vps/v1/virtual-machines/"+vmID+"/actions")
+	if err != nil {
 		return nil, err
 	}
-	items := extractItems(anyResp)
 	out := make([]ActionRecord, 0, len(items))
 	for _, it := range items {
 		out = append(out, decodeActionRecord(it))
@@ -259,11 +258,10 @@ func (c *Client) ListActions(ctx context.Context, vmID string) ([]ActionRecord, 
 }
 
 func (c *Client) ListFirewalls(ctx context.Context) ([]FirewallGroup, error) {
-	var anyResp any
-	if err := c.do(ctx, http.MethodGet, "/api/vps/v1/firewall", nil, &anyResp); err != nil {
+	items, err := c.listPaged(ctx, "/api/vps/v1/firewall")
+	if err != nil {
 		return nil, err
 	}
-	items := extractItems(anyResp)
 	out := make([]FirewallGroup, 0, len(items))
 	for _, it := range items {
 		out = append(out, decodeFirewallGroup(it))
@@ -328,6 +326,7 @@ func (c *Client) DetachFirewall(ctx context.Context, firewallID int, vmID string
 // protocol: "tcp"|"udp"|"icmp", port: "22"|"80-443"|"any",
 // source: "ipv4"|"ipv6"|"anywhere", sourceDetail: CIDR or "" for anywhere.
 func (c *Client) CreateFirewallRule(ctx context.Context, firewallID int, protocol, port, source, sourceDetail string) (FirewallRule, error) {
+	protocol, source = normalizeFirewallRule(protocol, source)
 	body := map[string]any{"protocol": protocol, "port": port, "source": source}
 	if sourceDetail != "" {
 		body["source_detail"] = sourceDetail
@@ -353,11 +352,10 @@ func (c *Client) DeleteFirewallRule(ctx context.Context, firewallID, ruleID int)
 }
 
 func (c *Client) ListPublicKeys(ctx context.Context) ([]PublicKey, error) {
-	var anyResp any
-	if err := c.do(ctx, http.MethodGet, "/api/vps/v1/public-keys", nil, &anyResp); err != nil {
+	items, err := c.listPaged(ctx, "/api/vps/v1/public-keys")
+	if err != nil {
 		return nil, err
 	}
-	items := extractItems(anyResp)
 	out := make([]PublicKey, 0, len(items))
 	for _, it := range items {
 		out = append(out, decodePublicKey(it))
@@ -491,11 +489,10 @@ func (c *Client) DownDockerProject(ctx context.Context, vmID, name string) error
 }
 
 func (c *Client) ListSubscriptions(ctx context.Context) ([]Subscription, error) {
-	var anyResp any
-	if err := c.do(ctx, http.MethodGet, "/api/billing/v1/subscriptions", nil, &anyResp); err != nil {
+	items, err := c.listPaged(ctx, "/api/billing/v1/subscriptions")
+	if err != nil {
 		return nil, err
 	}
-	items := extractItems(anyResp)
 	out := make([]Subscription, 0, len(items))
 	for _, it := range items {
 		out = append(out, decodeSubscription(it))
@@ -514,11 +511,10 @@ func (c *Client) DisableAutoRenewal(ctx context.Context, subID string) error {
 }
 
 func (c *Client) ListPaymentMethods(ctx context.Context) ([]PaymentMethod, error) {
-	var anyResp any
-	if err := c.do(ctx, http.MethodGet, "/api/billing/v1/payment-methods", nil, &anyResp); err != nil {
+	items, err := c.listPaged(ctx, "/api/billing/v1/payment-methods")
+	if err != nil {
 		return nil, err
 	}
-	items := extractItems(anyResp)
 	out := make([]PaymentMethod, 0, len(items))
 	for _, it := range items {
 		out = append(out, decodePaymentMethod(it))
@@ -605,8 +601,22 @@ func isStatus(err error, code int) bool {
 // errors (HTTP 429 and 5xx). It uses truncated exponential back-off and
 // honours context cancellation between attempts.
 func (c *Client) do(ctx context.Context, method, path string, body any, out any) error {
-	const maxRetries = 3
+	return c.doWithRetries(ctx, method, path, body, out, 3)
+}
+
+// doOnce executes a request without any retry. Use it for operations that are
+// not safe to repeat — a retried purchase can create (and bill for) a second
+// order when the first one actually succeeded behind a 5xx or a dropped
+// connection.
+func (c *Client) doOnce(ctx context.Context, method, path string, body any, out any) error {
+	return c.doWithRetries(ctx, method, path, body, out, 1)
+}
+
+func (c *Client) doWithRetries(ctx context.Context, method, path string, body any, out any, maxRetries int) error {
 	const baseDelay = 500 * time.Millisecond
+	if maxRetries < 1 {
+		maxRetries = 1
+	}
 
 	// Marshal body once; re-use the bytes on every attempt.
 	var bodyBytes []byte
@@ -906,7 +916,34 @@ func decodeMetrics(m map[string]any) Metrics {
 	if cpuTS > 0 {
 		out.LastSampleAt = time.Unix(cpuTS, 0)
 	}
+	out.CPUSeries = allSamples(m, "cpu_usage")
+	out.RAMSeries = allSamples(m, "ram_usage")
+	out.DiskSeries = allSamples(m, "disk_space")
+	out.NetInSeries = allSamples(m, "incoming_traffic")
+	out.NetOutSeries = allSamples(m, "outgoing_traffic")
 	return out
+}
+
+// allSamples returns the full time-ordered (timestamp, value) series for
+// m[key].usage. Returns nil if the metric is missing.
+func allSamples(m map[string]any, key string) []MetricPoint {
+	sub, ok := m[key].(map[string]any)
+	if !ok {
+		return nil
+	}
+	usage, ok := sub["usage"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	pts := make([]MetricPoint, 0, len(usage))
+	for kts, v := range usage {
+		var ts int64
+		fmt.Sscanf(kts, "%d", &ts)
+		f, _ := v.(float64)
+		pts = append(pts, MetricPoint{T: time.Unix(ts, 0), V: f})
+	}
+	sort.Slice(pts, func(i, j int) bool { return pts[i].T.Before(pts[j].T) })
+	return pts
 }
 
 // decodeActionResponse unwraps a data-envelope or bare-object response into an ActionRecord.

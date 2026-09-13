@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -27,6 +26,12 @@ import (
 type Options struct {
 	Cfg     config.AppConfig
 	CfgPath string
+
+	// FileToken is the token as it is stored in config.json (empty when the
+	// token came from the environment or the OS keyring). saveCfg writes this
+	// value back so that a token held outside the config file is never
+	// persisted to disk behind the user's back.
+	FileToken string
 }
 
 type screen int
@@ -52,6 +57,13 @@ const (
 	screenDocker
 	screenDockerContainers
 	screenDockerLogs
+	screenPostInstall
+	screenMonarx
+	screenCatalog
+	screenDomains
+	screenDomainDetail
+	screenDNS
+	screenDNSSnapshots
 )
 
 type inputPurpose int
@@ -66,6 +78,19 @@ const (
 	inpSaveViewName
 	inpFirewallName // new firewall group name
 	inpPubKeyName   // first step of two-step pub-key add
+	inpPanelPassword
+	inpDomainAvailability // domain name (no tld) to check
+	inpPurchasePassword   // root password during purchase/setup wizard
+)
+
+// pickPurpose tells the shared template picker what a selection means.
+type pickPurpose int
+
+const (
+	pickRecreateTemplate pickPurpose = iota
+	pickPurchasePrice
+	pickPurchaseTemplate
+	pickPurchaseDC
 )
 
 type confirmAction string
@@ -83,22 +108,36 @@ const (
 	confirmDeleteFirewallRule confirmAction = "delete-firewall-rule"
 	confirmAttachFirewall     confirmAction = "attach-firewall"
 	confirmDetachFirewall     confirmAction = "detach-firewall"
+	confirmSyncFirewall       confirmAction = "sync-firewall"
 	confirmDeletePubKey       confirmAction = "delete-pubkey"
+	confirmDeletePostInstall  confirmAction = "delete-postinstall"
+	confirmInstallMonarx      confirmAction = "install-monarx"
+	confirmUninstallMonarx    confirmAction = "uninstall-monarx"
+	confirmDeletePayment      confirmAction = "delete-payment"
+	confirmDefaultPayment     confirmAction = "default-payment"
+	confirmDeleteDNSRecord    confirmAction = "delete-dns-record"
+	confirmResetDNS           confirmAction = "reset-dns"
+	confirmRestoreDNSSnapshot confirmAction = "restore-dns-snapshot"
+	confirmPurchaseVM         confirmAction = "purchase-vm"
 )
 
 type item struct {
 	vm     hostinger.VM
 	styles styles
+	marked bool
 }
 
 func (i item) Title() string {
+	name := "(unknown VM)"
 	if i.vm.Hostname != "" {
-		return i.vm.Hostname
+		name = i.vm.Hostname
+	} else if i.vm.ID != "" {
+		name = "VM " + i.vm.ID
 	}
-	if i.vm.ID != "" {
-		return "VM " + i.vm.ID
+	if i.marked {
+		return "✓ " + name
 	}
-	return "(unknown VM)"
+	return name
 }
 
 func (i item) Description() string {
@@ -159,6 +198,10 @@ type Model struct {
 	vms     []hostinger.VM
 	current hostinger.VM
 
+	// multi-select for bulk power actions on the list screen
+	selectedVMs map[string]bool
+	bulkIDs     []string // VMs targeted by the pending bulk confirm
+
 	// details
 	showRawJSON bool
 	detailsVP   viewport.Model
@@ -199,10 +242,10 @@ type Model struct {
 	views list.Model
 
 	// template picker
-	templatePicker     list.Model
-	templates          []hostinger.Template
-	templatesLoaded    bool
-	pendingOpenPicker  bool // set by recreate flow; open picker when templates arrive
+	templatePicker    list.Model
+	templates         []hostinger.Template
+	templatesLoaded   bool
+	pendingOpenPicker bool // set by recreate flow; open picker when templates arrive
 
 	// data-center lookup cache (id → DataCenter)
 	dcByID            map[int]hostinger.DataCenter
@@ -211,6 +254,7 @@ type Model struct {
 	// auto-refresh
 	autoRefresh     bool
 	refreshEverySec int
+	tickGen         int // only ticks from this generation are honoured
 
 	// action log (per-VM)
 	vmActions  []hostinger.ActionRecord
@@ -256,6 +300,51 @@ type Model struct {
 	dockerContainerIdx int
 	dockerLogs         []string
 	dockerLogsVP       viewport.Model
+
+	// docker create form
+	dockerCreating bool
+	dcInputs       [3]textinput.Model // project name, compose file path, environment
+	dcFocus        int
+
+	// firewall rule edit (reuses fwRuleInputs); 0 = adding, >0 = editing rule id
+	editingFWRuleID int
+
+	// post-install scripts
+	postInstall    []hostinger.PostInstallScript
+	postInstallIdx int
+	piEditing      bool
+	piEditID       int                // 0 = creating, >0 = editing
+	piInputs       [2]textinput.Model // name, content
+	piFocus        int
+
+	// malware scanner (monarx)
+	monarx hostinger.MonarxStatus
+
+	// catalog / purchase
+	catalog    []hostinger.CatalogItem
+	catalogIdx int
+
+	// purchase / setup wizard state (drives the shared template picker)
+	pickerPurpose   pickPurpose
+	purchaseItem    hostinger.CatalogItem
+	purchasePriceID string
+	purchaseSetup   hostinger.VMSetup
+	setupVMID       string // non-empty → flow provisions an existing VM via SetupVM
+
+	// payment method selection in billing screen (reuses billingIdx)
+
+	// domains
+	domains      []hostinger.Domain
+	domainIdx    int
+	domainDetail hostinger.DomainDetail
+	availability []hostinger.DomainAvailability
+
+	// dns
+	dnsDomain  string
+	dnsRecords []hostinger.DNSRecord
+	dnsIdx     int
+	dnsSnaps   []hostinger.DNSSnapshot
+	dnsSnapIdx int
 }
 
 func NewModel(c *hostinger.Client, opts Options) Model {
@@ -330,6 +419,26 @@ func NewModel(c *hostinger.Client, opts Options) Model {
 		nsIns[i] = ti
 	}
 
+	var dcIns [3]textinput.Model
+	dcPlaceholders := []string{"project name (e.g. my-stack)", "compose file path (e.g. ~/docker-compose.yml)", "ENV=value;ENV2=value2 (optional)"}
+	for i := range dcIns {
+		ti := textinput.New()
+		ti.CharLimit = 1024
+		ti.Width = 60
+		ti.Placeholder = dcPlaceholders[i]
+		dcIns[i] = ti
+	}
+
+	var piIns [2]textinput.Model
+	piPlaceholders := []string{"script name", "script path (e.g. ~/setup.sh)"}
+	for i := range piIns {
+		ti := textinput.New()
+		ti.CharLimit = 4096
+		ti.Width = 60
+		ti.Placeholder = piPlaceholders[i]
+		piIns[i] = ti
+	}
+
 	refresh := opts.Cfg.UI.RefreshSeconds
 	if refresh <= 0 {
 		refresh = 30
@@ -351,12 +460,15 @@ func NewModel(c *hostinger.Client, opts Options) Model {
 		fwRuleInputs:    fwRuleIns,
 		pkInputs:        pkIns,
 		nsInputs:        nsIns,
+		dcInputs:        dcIns,
+		piInputs:        piIns,
 		screen:          screenList,
 		autoRefresh:     opts.Cfg.UI.AutoRefresh,
 		refreshEverySec: refresh,
 		detailsVP:       viewport.New(0, 0),
 		metricsPeriod:   time.Hour,
 		dcByID:          map[int]hostinger.DataCenter{},
+		selectedVMs:     map[string]bool{},
 	}
 }
 
@@ -396,7 +508,8 @@ func (m Model) tickCmd() tea.Cmd {
 	if d <= 0 {
 		d = 30 * time.Second
 	}
-	return tea.Tick(d, func(t time.Time) tea.Msg { return tickMsg(t) })
+	gen := m.tickGen
+	return tea.Tick(d, func(t time.Time) tea.Msg { return tickMsg{t: t, gen: gen} })
 }
 
 func (m Model) vmActionCmd(action, id string) tea.Cmd {
@@ -422,6 +535,41 @@ func (m Model) vmActionCmd(action, id string) tea.Cmd {
 		}
 		return actionDoneMsg{action: action, vmID: id, actionID: act.ID}
 	}
+}
+
+// bulkActionCmd applies a power action to several VMs sequentially and reports a
+// single summary, then triggers a refresh. Per-action polling is skipped for
+// bulk operations.
+func (m Model) bulkActionCmd(action string, ids []string) tea.Cmd {
+	api := m.api
+	return tea.Sequence(
+		func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(len(ids)+1)*40*time.Second)
+			defer cancel()
+			var ok, fail int
+			for _, id := range ids {
+				var err error
+				switch action {
+				case "start":
+					_, err = api.StartVM(ctx, id)
+				case "stop":
+					_, err = api.StopVM(ctx, id)
+				case "restart":
+					_, err = api.RestartVM(ctx, id)
+				}
+				if err != nil {
+					fail++
+				} else {
+					ok++
+				}
+			}
+			if fail > 0 {
+				return statusMsg(fmt.Sprintf("%s: %d ok, %d failed", action, ok, fail))
+			}
+			return statusMsg(fmt.Sprintf("%s: %d VM(s)", action, ok))
+		},
+		m.refreshCmd(),
+	)
 }
 
 func (m Model) getVMDetailCmd(id string) tea.Cmd {
@@ -609,6 +757,107 @@ func (m Model) loadDockerLogsCmd(vmID, projectName string) tea.Cmd {
 	}
 }
 
+func (m Model) loadPostInstallCmd() tea.Cmd {
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		list, err := api.ListPostInstallScripts(ctx)
+		if err != nil {
+			return errMsg{err: err}
+		}
+		return postInstallMsg{list: list}
+	}
+}
+
+func (m Model) loadMonarxCmd(vmID string) tea.Cmd {
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		st, err := api.GetMonarx(ctx, vmID)
+		if err != nil {
+			return errMsg{err: err}
+		}
+		return monarxMsg{vmID: vmID, status: st}
+	}
+}
+
+func (m Model) loadCatalogCmd() tea.Cmd {
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		list, err := api.ListCatalog(ctx)
+		if err != nil {
+			return errMsg{err: err}
+		}
+		// VPS plans only — that's all this TUI can provision.
+		out := list[:0]
+		for _, c := range list {
+			if strings.EqualFold(c.Category, "VPS") {
+				out = append(out, c)
+			}
+		}
+		if len(out) == 0 {
+			out = list
+		}
+		return catalogMsg{list: out}
+	}
+}
+
+func (m Model) loadDomainsCmd() tea.Cmd {
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		list, err := api.ListDomains(ctx)
+		if err != nil {
+			return errMsg{err: err}
+		}
+		return domainsMsg{list: list}
+	}
+}
+
+func (m Model) loadDomainDetailCmd(domain string) tea.Cmd {
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		d, err := api.GetDomain(ctx, domain)
+		if err != nil {
+			return errMsg{err: err}
+		}
+		return domainDetailMsg{detail: d}
+	}
+}
+
+func (m Model) loadDNSCmd(domain string) tea.Cmd {
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		list, err := api.GetDNSRecords(ctx, domain)
+		if err != nil {
+			return errMsg{err: err}
+		}
+		return dnsMsg{domain: domain, list: list}
+	}
+}
+
+func (m Model) loadDNSSnapshotsCmd(domain string) tea.Cmd {
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		list, err := api.ListDNSSnapshots(ctx, domain)
+		if err != nil {
+			return errMsg{err: err}
+		}
+		return dnsSnapsMsg{domain: domain, list: list}
+	}
+}
+
 func (m Model) selected() (hostinger.VM, bool) {
 	it := m.list.SelectedItem()
 	if it == nil {
@@ -625,9 +874,28 @@ func (m *Model) setVMItems(vms []hostinger.VM) {
 	m.vms = vms
 	items := make([]list.Item, 0, len(vms))
 	for _, vm := range vms {
-		items = append(items, item{vm: vm, styles: m.styles})
+		items = append(items, item{vm: vm, styles: m.styles, marked: m.selectedVMs[vm.ID]})
 	}
 	m.list.SetItems(items)
+}
+
+// rebuildItems refreshes the list items in place (e.g. after a selection change)
+// without re-fetching from the API.
+func (m *Model) rebuildItems() {
+	cur := m.list.Index()
+	m.setVMItems(m.vms)
+	m.list.Select(cur)
+}
+
+// selectedIDs returns the marked VM ids in list order.
+func (m Model) selectedIDs() []string {
+	var ids []string
+	for _, vm := range m.vms {
+		if m.selectedVMs[vm.ID] {
+			ids = append(ids, vm.ID)
+		}
+	}
+	return ids
 }
 
 func (m *Model) gotoConfirm(kind confirmAction, detail string) {
@@ -655,7 +923,9 @@ func (m *Model) gotoInput(p inputPurpose, prompt, placeholder string, secret boo
 func (m *Model) openActionMenu() {
 	items := []list.Item{
 		menuItem{label: "Recreate (reinstall OS)", key: "recreate"},
+		menuItem{label: "Setup / provision VM", key: "setup"},
 		menuItem{label: "Set root password", key: "set-password"},
+		menuItem{label: "Set panel password", key: "set-panel-password"},
 		menuItem{label: "Set hostname", key: "set-hostname"},
 		menuItem{label: "Set PTR (reverse DNS)", key: "set-ptr"},
 		menuItem{label: "Nameservers", key: "nameservers"},
@@ -668,6 +938,8 @@ func (m *Model) openActionMenu() {
 		menuItem{label: "Firewall groups", key: "firewall"},
 		menuItem{label: "Public keys", key: "pubkeys"},
 		menuItem{label: "Docker projects", key: "docker"},
+		menuItem{label: "Malware scanner (Monarx)", key: "monarx"},
+		menuItem{label: "Post-install scripts", key: "postinstall"},
 		menuItem{label: "Edit SSH options", key: "ssh-opts"},
 	}
 	m.menu.SetItems(items)
@@ -733,6 +1005,80 @@ func (m *Model) populateTemplatePicker() {
 	m.templatePicker.SetItems(items)
 }
 
+func labelHead(label string) string {
+	if idx := strings.Index(label, "  —  "); idx >= 0 {
+		return label[:idx]
+	}
+	return label
+}
+
+// pickerSelect handles a chosen item in the shared template picker, dispatching
+// on m.pickerPurpose to drive either the recreate or the purchase/setup wizard.
+func (m *Model) pickerSelect(mi menuItem) []tea.Cmd {
+	switch m.pickerPurpose {
+	case pickRecreateTemplate:
+		tplID, _ := strconv.Atoi(mi.key)
+		m.pendingTemplateID = tplID
+		m.pendingTemplateName = labelHead(mi.label)
+		m.gotoInput(inpRecreatePassword, "Root password (min 12, blank = random)", "", true)
+		return nil
+	case pickPurchasePrice:
+		m.purchasePriceID = mi.key
+		m.pickerPurpose = pickPurchaseTemplate
+		m.populateTemplatePicker()
+		m.templatePicker.Title = "Select OS template"
+		m.templatePicker.ResetSelected()
+		return nil
+	case pickPurchaseTemplate:
+		m.purchaseSetup.TemplateID, _ = strconv.Atoi(mi.key)
+		m.pendingTemplateName = labelHead(mi.label)
+		m.pickerPurpose = pickPurchaseDC
+		m.populateDCPicker()
+		m.templatePicker.Title = "Select data center"
+		m.templatePicker.ResetSelected()
+		return nil
+	case pickPurchaseDC:
+		m.purchaseSetup.DataCenterID, _ = strconv.Atoi(mi.key)
+		m.gotoInput(inpPurchasePassword, "Root password (min 12, blank = random)", "", true)
+		return nil
+	}
+	return nil
+}
+
+func (m *Model) populatePricePicker(item hostinger.CatalogItem) {
+	items := make([]list.Item, 0, len(item.Prices))
+	for _, p := range item.Prices {
+		label := p.Name
+		if label == "" {
+			label = p.ID
+		}
+		price := formatCents(p.Price, p.Currency)
+		label = fmt.Sprintf("%s  —  %s", label, price)
+		items = append(items, menuItem{label: label, key: p.ID})
+	}
+	m.templatePicker.SetItems(items)
+}
+
+func (m *Model) populateDCPicker() {
+	dcs := make([]hostinger.DataCenter, 0, len(m.dcByID))
+	for _, dc := range m.dcByID {
+		dcs = append(dcs, dc)
+	}
+	sort.Slice(dcs, func(i, j int) bool { return dcs[i].ID < dcs[j].ID })
+	items := make([]list.Item, 0, len(dcs))
+	for _, dc := range dcs {
+		label := dc.City
+		if label == "" {
+			label = dc.Name
+		}
+		if dc.Location != "" {
+			label += "  —  " + dc.Location
+		}
+		items = append(items, menuItem{label: label, key: strconv.Itoa(dc.ID)})
+	}
+	m.templatePicker.SetItems(items)
+}
+
 func (m *Model) updateTemplatePicker(msg tea.Msg) []tea.Cmd {
 	if km, ok := msg.(tea.KeyMsg); ok {
 		if m.templatePicker.FilterState() == list.Filtering {
@@ -746,16 +1092,7 @@ func (m *Model) updateTemplatePicker(msg tea.Msg) []tea.Cmd {
 			return nil
 		case "enter":
 			if mi, ok := m.templatePicker.SelectedItem().(menuItem); ok {
-				tplID, _ := strconv.Atoi(mi.key)
-				m.pendingTemplateID = tplID
-				// Extract name from label (strip description suffix if any)
-				name := mi.label
-				if idx := strings.Index(name, "  —  "); idx >= 0 {
-					name = name[:idx]
-				}
-				m.pendingTemplateName = name
-				m.gotoInput(inpRecreatePassword, "Root password (min 12, blank = random)", "", true)
-				return nil
+				return m.pickerSelect(mi)
 			}
 		}
 	}
@@ -788,7 +1125,11 @@ func (m Model) saveCfg() {
 	if m.opts.CfgPath == "" {
 		return
 	}
-	_ = config.Save(m.opts.CfgPath, m.cfg)
+	// Never write back a token that wasn't in the file to begin with: it may
+	// have come from the environment or the OS keyring.
+	out := m.cfg
+	out.API.Token = m.opts.FileToken
+	_ = config.Save(m.opts.CfgPath, out)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -808,10 +1149,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spin, cmd = m.spin.Update(msg)
 		cmds = append(cmds, cmd)
 	case tickMsg:
-		if m.autoRefresh && m.screen == screenList {
-			cmds = append(cmds, m.refreshCmd())
-		}
-		if m.autoRefresh {
+		// Drop ticks left over from a previous auto-refresh generation.
+		if msg.gen == m.tickGen && m.autoRefresh {
+			if m.screen == screenList {
+				cmds = append(cmds, m.refreshCmd())
+			}
 			cmds = append(cmds, m.tickCmd())
 		}
 	case errMsg:
@@ -820,6 +1162,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 	case statusMsg:
 		m.statusLn = string(msg)
+		m.busy = false
+		m.lastErr = nil
 	case vmsMsg:
 		m.lastErr = nil
 		m.busy = false
@@ -838,7 +1182,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case backupsMsg:
 		m.lastErr = nil
 		m.busy = false
-		m.backups = msg.list
+		// Sort once, here, so the rendered order and m.backupIdx always agree —
+		// the restore target must be the row the user actually highlighted.
+		m.backups = sortBackups(msg.list)
 		if m.backupIdx >= len(m.backups) {
 			m.backupIdx = 0
 		}
@@ -877,9 +1223,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.lastErr = fmt.Errorf("action %s failed (id=%d)", m.pollingActionName, rec.ID)
 				m.statusLn = ""
 			default:
-				// still pending — poll again
-				m.statusLn = fmt.Sprintf("⏳ %s: %s …", m.pollingActionName, rec.State)
-				cmds = append(cmds, m.pollActionCmd(m.pollingVMID, m.pollingActionID))
+				// Still pending — poll again, unless this is a leftover reply
+				// for an action that has already been resolved.
+				if m.pollingActionID > 0 {
+					m.statusLn = fmt.Sprintf("⏳ %s: %s …", m.pollingActionName, rec.State)
+					cmds = append(cmds, m.pollActionCmd(m.pollingVMID, m.pollingActionID))
+				}
 			}
 		}
 	case templatesMsg:
@@ -941,6 +1290,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.dockerLogsVP = viewport.New(m.width-4, m.height-6)
 		m.dockerLogsVP.SetContent(strings.Join(msg.lines, "\n"))
 		m.screen = screenDockerLogs
+	case postInstallMsg:
+		m.busy = false
+		m.postInstall = msg.list
+		if m.postInstallIdx >= len(m.postInstall) {
+			m.postInstallIdx = 0
+		}
+	case monarxMsg:
+		m.busy = false
+		m.monarx = msg.status
+	case catalogMsg:
+		m.busy = false
+		m.catalog = msg.list
+		m.catalogIdx = 0
+	case domainsMsg:
+		m.busy = false
+		m.domains = msg.list
+		m.domainIdx = 0
+	case domainDetailMsg:
+		m.busy = false
+		m.domainDetail = msg.detail
+		m.screen = screenDomainDetail
+	case availabilityMsg:
+		m.busy = false
+		m.availability = msg.list
+	case dnsMsg:
+		m.busy = false
+		m.dnsDomain = msg.domain
+		m.dnsRecords = msg.list
+		m.dnsIdx = 0
+		m.screen = screenDNS
+	case dnsSnapsMsg:
+		m.busy = false
+		m.dnsSnaps = msg.list
+		m.dnsSnapIdx = 0
+		m.screen = screenDNSSnapshots
 	}
 
 	// ── Global key handlers ──────────────────────────────────────────────────
@@ -955,14 +1339,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		isReadOnly := func() bool {
 			switch m.screen {
 			case screenActionMenu, screenSnapshot, screenBackups, screenMetrics,
-				screenViews, screenTemplatePicker,
+				screenViews,
 				screenActions, screenFirewall, screenBilling,
-				screenDocker, screenDockerContainers:
+				screenDockerContainers,
+				screenMonarx, screenCatalog, screenDomains, screenDomainDetail,
+				screenDNS, screenDNSSnapshots:
 				return true
+			case screenTemplatePicker:
+				// 'q' is filter text while the filter is being typed.
+				return m.templatePicker.FilterState() != list.Filtering
+			case screenDocker:
+				return !m.dockerCreating
 			case screenFirewallRules:
 				return !m.addingFWRule
 			case screenPubKeys:
 				return !m.addingPK
+			case screenPostInstall:
+				return !m.piEditing
 			case screenDockerLogs:
 				return true
 			}
@@ -1014,6 +1407,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.updateDockerContainers(msg)...)
 	case screenDockerLogs:
 		cmds = append(cmds, m.updateDockerLogs(msg)...)
+	case screenPostInstall:
+		cmds = append(cmds, m.updatePostInstall(msg)...)
+	case screenMonarx:
+		cmds = append(cmds, m.updateMonarx(msg)...)
+	case screenCatalog:
+		cmds = append(cmds, m.updateCatalog(msg)...)
+	case screenDomains:
+		cmds = append(cmds, m.updateDomains(msg)...)
+	case screenDomainDetail:
+		cmds = append(cmds, m.updateDomainDetail(msg)...)
+	case screenDNS:
+		cmds = append(cmds, m.updateDNS(msg)...)
+	case screenDNSSnapshots:
+		cmds = append(cmds, m.updateDNSSnapshots(msg)...)
 	}
 
 	return m, tea.Batch(cmds...)
@@ -1034,7 +1441,7 @@ func (m Model) View() string {
 	switch m.screen {
 	case screenList:
 		body = m.list.View()
-		help = "r refresh • s start • x stop • R restart • e ssh • enter details • a actions • n snap • b backups • m metrics • A auto • o ssh-opts • V views • S save view • y/Y copy ip/id • $ billing • q quit"
+		help = "r refresh • s start • x stop • R restart • e ssh • enter details • a actions • n snap • b backups • m metrics • space select • A auto • V views • $ billing • D domains • C catalog • y/Y copy • q quit"
 	case screenDetails:
 		body = m.viewDetails()
 		help = "J raw json • n snap • b backups • m metrics • a actions • esc back"
@@ -1076,7 +1483,7 @@ func (m Model) View() string {
 		if m.addingFWRule {
 			help = "tab next • enter save rule • esc cancel"
 		} else {
-			help = "n add rule • d delete rule • a attach to VM • x detach from VM • R refresh • esc back"
+			help = "n add • e edit • d delete • a attach • x detach • S sync • R refresh • esc back"
 		}
 	case screenPubKeys:
 		body = m.viewPubKeys()
@@ -1087,19 +1494,48 @@ func (m Model) View() string {
 		}
 	case screenBilling:
 		body = m.viewBilling()
-		help = "tab subs/methods • r toggle auto-renewal • R refresh • esc back"
+		help = "tab subs/methods • r auto-renewal • m make default • D delete method • R refresh • esc back"
 	case screenNameservers:
 		body = m.viewNameservers()
 		help = "tab next • enter save • esc cancel"
 	case screenDocker:
 		body = m.viewDocker()
-		help = "enter containers • s start • x stop • R restart • u update • D down • R refresh list • esc back"
+		if m.dockerCreating {
+			help = "tab next • enter create • esc cancel"
+		} else {
+			help = "enter containers • c create • s start • x stop • r restart • u update • D down • R refresh • esc back"
+		}
 	case screenDockerContainers:
 		body = m.viewDockerContainers()
 		help = "L logs • esc back"
 	case screenDockerLogs:
 		body = m.viewDockerLogs()
 		help = "↑/↓ scroll • esc back"
+	case screenPostInstall:
+		body = m.viewPostInstall()
+		if m.piEditing {
+			help = "tab next • enter save • esc cancel"
+		} else {
+			help = "n new • e edit • d delete • R refresh • esc back"
+		}
+	case screenMonarx:
+		body = m.viewMonarx()
+		help = "i install • u uninstall • R refresh • esc back"
+	case screenCatalog:
+		body = m.viewCatalog()
+		help = "↑/↓ select • enter purchase • R refresh • esc back"
+	case screenDomains:
+		body = m.viewDomains()
+		help = "enter details • z dns • c check availability • R refresh • esc back"
+	case screenDomainDetail:
+		body = m.viewDomainDetail()
+		help = "l toggle lock • p toggle privacy • z dns • R refresh • esc back"
+	case screenDNS:
+		body = m.viewDNS()
+		help = "d delete record • x reset zone • s snapshots • R refresh • esc back"
+	case screenDNSSnapshots:
+		body = m.viewDNSSnapshots()
+		help = "r restore • R refresh • ↑/↓ select • esc back"
 	}
 
 	footer := ""
@@ -1127,19 +1563,47 @@ func (m *Model) updateList(msg tea.Msg) []tea.Cmd {
 			m.busy = true
 			m.lastErr = nil
 			cmds = append(cmds, m.refreshCmd())
-		case keyMatches(km, m.keys.Start):
+		case km.String() == " ":
 			if vm, ok := m.selected(); ok {
+				if m.selectedVMs[vm.ID] {
+					delete(m.selectedVMs, vm.ID)
+				} else {
+					m.selectedVMs[vm.ID] = true
+				}
+				m.rebuildItems()
+				m.statusLn = fmt.Sprintf("%d selected", len(m.selectedVMs))
+			}
+		case km.String() == "ctrl+a":
+			for _, vm := range m.vms {
+				m.selectedVMs[vm.ID] = true
+			}
+			m.rebuildItems()
+			m.statusLn = fmt.Sprintf("%d selected", len(m.selectedVMs))
+		case keyMatches(km, m.keys.Start):
+			if ids := m.selectedIDs(); len(ids) > 0 {
+				m.busy = true
+				m.selectedVMs = map[string]bool{}
+				cmds = append(cmds, m.bulkActionCmd("start", ids))
+			} else if vm, ok := m.selected(); ok {
 				m.busy = true
 				cmds = append(cmds, m.vmActionCmd("start", vm.ID))
 			}
 		case keyMatches(km, m.keys.Stop):
-			if vm, ok := m.selected(); ok {
+			if ids := m.selectedIDs(); len(ids) > 0 {
+				m.bulkIDs = ids
+				m.gotoConfirm(confirmStop, fmt.Sprintf("Stop %d selected VM(s)?", len(ids)))
+			} else if vm, ok := m.selected(); ok {
 				m.current = vm
+				m.bulkIDs = nil
 				m.gotoConfirm(confirmStop, "Stop "+vm.Hostname+" ("+vm.ID+")?")
 			}
 		case keyMatches(km, m.keys.Restart):
-			if vm, ok := m.selected(); ok {
+			if ids := m.selectedIDs(); len(ids) > 0 {
+				m.bulkIDs = ids
+				m.gotoConfirm(confirmRestart, fmt.Sprintf("Restart %d selected VM(s)?", len(ids)))
+			} else if vm, ok := m.selected(); ok {
 				m.current = vm
+				m.bulkIDs = nil
 				m.gotoConfirm(confirmRestart, "Restart "+vm.Hostname+" ("+vm.ID+")?")
 			}
 		case keyMatches(km, m.keys.SSH):
@@ -1185,6 +1649,8 @@ func (m *Model) updateList(msg tea.Msg) []tea.Cmd {
 			m.autoRefresh = !m.autoRefresh
 			m.cfg.UI.AutoRefresh = m.autoRefresh
 			m.saveCfg()
+			// Bump the generation so any tick still in flight is ignored.
+			m.tickGen++
 			if m.autoRefresh {
 				m.statusLn = "auto-refresh on"
 				cmds = append(cmds, m.tickCmd())
@@ -1212,6 +1678,16 @@ func (m *Model) updateList(msg tea.Msg) []tea.Cmd {
 			m.screen = screenBilling
 			m.busy = true
 			cmds = append(cmds, m.loadBillingCmd())
+		case km.String() == "D":
+			m.prevScrn = m.screen
+			m.screen = screenDomains
+			m.busy = true
+			cmds = append(cmds, m.loadDomainsCmd())
+		case km.String() == "C":
+			m.prevScrn = m.screen
+			m.screen = screenCatalog
+			m.busy = true
+			cmds = append(cmds, m.loadCatalogCmd())
 		}
 	}
 	var cmd tea.Cmd
@@ -1325,11 +1801,30 @@ func (m *Model) updateConfirm(msg tea.Msg) []tea.Cmd {
 	}
 	id := m.current.ID
 	m.screen = m.prevScrn
-	m.busy = true
+	cmds := m.confirmCmds(id)
+	// Only spin when work was actually dispatched, otherwise the spinner has
+	// nothing to switch it off again.
+	m.busy = len(cmds) > 0
+	return cmds
+}
+
+func (m *Model) confirmCmds(id string) []tea.Cmd {
 	switch m.confirmKind {
 	case confirmStop:
+		if len(m.bulkIDs) > 0 {
+			ids := m.bulkIDs
+			m.bulkIDs = nil
+			m.selectedVMs = map[string]bool{}
+			return []tea.Cmd{m.bulkActionCmd("stop", ids)}
+		}
 		return []tea.Cmd{m.vmActionCmd("stop", id)}
 	case confirmRestart:
+		if len(m.bulkIDs) > 0 {
+			ids := m.bulkIDs
+			m.bulkIDs = nil
+			m.selectedVMs = map[string]bool{}
+			return []tea.Cmd{m.bulkActionCmd("restart", ids)}
+		}
 		return []tea.Cmd{m.vmActionCmd("restart", id)}
 	case confirmCreateSnapshot:
 		return []tea.Cmd{m.snapshotActionCmd("create", func(ctx context.Context) (hostinger.ActionRecord, error) {
@@ -1346,7 +1841,7 @@ func (m *Model) updateConfirm(msg tea.Msg) []tea.Cmd {
 	case confirmRestoreBackup:
 		if m.backupIdx < len(m.backups) {
 			bid := m.backups[m.backupIdx].ID
-			return []tea.Cmd{func() tea.Msg {
+			return []tea.Cmd{mutateThen(func() tea.Msg {
 				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 				defer cancel()
 				act, err := m.api.RestoreBackup(ctx, id, bid)
@@ -1354,7 +1849,7 @@ func (m *Model) updateConfirm(msg tea.Msg) []tea.Cmd {
 					return errMsg{err: err}
 				}
 				return actionDoneMsg{action: "restore-backup", vmID: id, actionID: act.ID}
-			}, m.listBackupsCmd(id)}
+			}, m.listBackupsCmd(id))}
 		}
 	case confirmRecreate:
 		tplID := m.pendingTemplateID
@@ -1380,28 +1875,28 @@ func (m *Model) updateConfirm(msg tea.Msg) []tea.Cmd {
 		}}
 	case confirmDeleteFirewall:
 		fwID := m.selFirewall.ID
-		return []tea.Cmd{func() tea.Msg {
+		return []tea.Cmd{mutateThen(func() tea.Msg {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			if err := m.api.DeleteFirewall(ctx, fwID); err != nil {
 				return errMsg{err: err}
 			}
 			return actionDoneMsg{action: "delete-firewall", vmID: id}
-		}, m.loadFirewallsCmd()}
+		}, m.loadFirewallsCmd())}
 	case confirmDeleteFirewallRule:
 		fwID := m.selFirewall.ID
 		ruleID := 0
 		if m.firewallRuleIdx < len(m.selFirewall.Rules) {
 			ruleID = m.selFirewall.Rules[m.firewallRuleIdx].ID
 		}
-		return []tea.Cmd{func() tea.Msg {
+		return []tea.Cmd{mutateThen(func() tea.Msg {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			if err := m.api.DeleteFirewallRule(ctx, fwID, ruleID); err != nil {
 				return errMsg{err: err}
 			}
 			return actionDoneMsg{action: "delete-firewall-rule", vmID: id}
-		}, m.loadFirewallDetailCmd(fwID)}
+		}, m.loadFirewallDetailCmd(fwID))}
 	case confirmAttachFirewall:
 		fwID := m.selFirewall.ID
 		vmID := m.current.ID
@@ -1431,14 +1926,145 @@ func (m *Model) updateConfirm(msg tea.Msg) []tea.Cmd {
 		if m.pubKeyIdx < len(m.pubKeys) {
 			keyID = m.pubKeys[m.pubKeyIdx].ID
 		}
-		return []tea.Cmd{func() tea.Msg {
+		return []tea.Cmd{mutateThen(func() tea.Msg {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			if err := m.api.DeletePublicKey(ctx, keyID); err != nil {
 				return errMsg{err: err}
 			}
 			return actionDoneMsg{action: "delete-pubkey", vmID: id}
-		}, m.loadPubKeysCmd()}
+		}, m.loadPubKeysCmd())}
+	case confirmSyncFirewall:
+		fwID := m.selFirewall.ID
+		vmID := m.current.ID
+		return []tea.Cmd{func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			act, err := m.api.SyncFirewall(ctx, fwID, vmID)
+			if err != nil {
+				return errMsg{err: err}
+			}
+			return actionDoneMsg{action: "sync-firewall", vmID: vmID, actionID: act.ID}
+		}}
+	case confirmDeletePostInstall:
+		pid := 0
+		if m.postInstallIdx < len(m.postInstall) {
+			pid = m.postInstall[m.postInstallIdx].ID
+		}
+		return []tea.Cmd{mutateThen(func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := m.api.DeletePostInstallScript(ctx, pid); err != nil {
+				return errMsg{err: err}
+			}
+			return statusMsg("post-install script deleted")
+		}, m.loadPostInstallCmd())}
+	case confirmInstallMonarx:
+		vmID := m.current.ID
+		return []tea.Cmd{func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer cancel()
+			act, err := m.api.InstallMonarx(ctx, vmID)
+			if err != nil {
+				return errMsg{err: err}
+			}
+			return actionDoneMsg{action: "install-monarx", vmID: vmID, actionID: act.ID}
+		}}
+	case confirmUninstallMonarx:
+		vmID := m.current.ID
+		return []tea.Cmd{func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer cancel()
+			act, err := m.api.UninstallMonarx(ctx, vmID)
+			if err != nil {
+				return errMsg{err: err}
+			}
+			return actionDoneMsg{action: "uninstall-monarx", vmID: vmID, actionID: act.ID}
+		}}
+	case confirmDefaultPayment:
+		pmID := 0
+		if m.billingIdx < len(m.paymentMethods) {
+			pmID = m.paymentMethods[m.billingIdx].ID
+		}
+		return []tea.Cmd{mutateThen(func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := m.api.SetDefaultPaymentMethod(ctx, pmID); err != nil {
+				return errMsg{err: err}
+			}
+			return statusMsg("default payment method updated")
+		}, m.loadBillingCmd())}
+	case confirmDeletePayment:
+		pmID := 0
+		if m.billingIdx < len(m.paymentMethods) {
+			pmID = m.paymentMethods[m.billingIdx].ID
+		}
+		return []tea.Cmd{mutateThen(func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := m.api.DeletePaymentMethod(ctx, pmID); err != nil {
+				return errMsg{err: err}
+			}
+			return statusMsg("payment method deleted")
+		}, m.loadBillingCmd())}
+	case confirmDeleteDNSRecord:
+		domain := m.dnsDomain
+		var rec hostinger.DNSRecord
+		if m.dnsIdx < len(m.dnsRecords) {
+			rec = m.dnsRecords[m.dnsIdx]
+		}
+		return []tea.Cmd{mutateThen(func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			if err := m.api.DeleteDNSRecords(ctx, domain, []hostinger.DNSRecord{rec}); err != nil {
+				return errMsg{err: err}
+			}
+			return statusMsg("dns record deleted")
+		}, m.loadDNSCmd(domain))}
+	case confirmResetDNS:
+		domain := m.dnsDomain
+		return []tea.Cmd{mutateThen(func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			if err := m.api.ResetDNS(ctx, domain); err != nil {
+				return errMsg{err: err}
+			}
+			return statusMsg("dns zone reset to defaults")
+		}, m.loadDNSCmd(domain))}
+	case confirmRestoreDNSSnapshot:
+		domain := m.dnsDomain
+		sid := 0
+		if m.dnsSnapIdx < len(m.dnsSnaps) {
+			sid = m.dnsSnaps[m.dnsSnapIdx].ID
+		}
+		return []tea.Cmd{mutateThen(func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := m.api.RestoreDNSSnapshot(ctx, domain, sid); err != nil {
+				return errMsg{err: err}
+			}
+			return statusMsg("dns snapshot restored")
+		}, m.loadDNSCmd(domain))}
+	case confirmPurchaseVM:
+		m.screen = screenList // land on the list, not the blurred password input
+		itemID := m.purchasePriceID
+		setup := m.purchaseSetup
+		setupVMID := m.setupVMID
+		return []tea.Cmd{mutateThen(func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			if setupVMID != "" {
+				act, err := m.api.SetupVM(ctx, setupVMID, setup)
+				if err != nil {
+					return errMsg{err: err}
+				}
+				return actionDoneMsg{action: "setup-vm", vmID: setupVMID, actionID: act.ID}
+			}
+			if _, err := m.api.PurchaseVM(ctx, itemID, 0, setup); err != nil {
+				return errMsg{err: err}
+			}
+			return statusMsg("VM purchased — provisioning started")
+		}, m.refreshCmd())}
 	}
 	return nil
 }
@@ -1452,7 +2078,7 @@ func (m Model) viewConfirm() string {
 
 func (m *Model) snapshotActionCmd(action string, do func(ctx context.Context) (hostinger.ActionRecord, error)) tea.Cmd {
 	id := m.current.ID
-	return tea.Sequence(
+	return mutateThen(
 		func() tea.Msg {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
@@ -1464,6 +2090,21 @@ func (m *Model) snapshotActionCmd(action string, do func(ctx context.Context) (h
 		},
 		m.getSnapshotCmd(id),
 	)
+}
+
+// mutateThen runs a mutating command and, only when it succeeded, follows it
+// with a reload. The ordering matters: run concurrently (tea.Batch), the reload
+// races the mutation and redisplays the row that was just deleted. The
+// short-circuit matters too — a reload that lands after a failure would clear
+// the error banner the mutation just set.
+func mutateThen(mutate, reload tea.Cmd) tea.Cmd {
+	return func() tea.Msg {
+		msg := mutate()
+		if _, failed := msg.(errMsg); failed {
+			return msg
+		}
+		return tea.Sequence(func() tea.Msg { return msg }, reload)()
+	}
 }
 
 func (m *Model) updateActionMenu(msg tea.Msg) []tea.Cmd {
@@ -1486,7 +2127,11 @@ func (m *Model) updateActionMenu(msg tea.Msg) []tea.Cmd {
 func (m *Model) runMenuItem(key string) []tea.Cmd {
 	switch key {
 	case "recreate":
+		m.pickerPurpose = pickRecreateTemplate
 		if m.templatesLoaded {
+			m.populateTemplatePicker()
+			m.templatePicker.Title = "Select OS template"
+			m.templatePicker.ResetSelected()
 			m.prevScrn = m.screen
 			m.screen = screenTemplatePicker
 			return nil
@@ -1496,8 +2141,28 @@ func (m *Model) runMenuItem(key string) []tea.Cmd {
 		m.pendingOpenPicker = true
 		m.busy = true
 		return []tea.Cmd{m.loadTemplatesCmd()}
+	case "setup":
+		if !m.templatesLoaded || len(m.dcByID) == 0 {
+			m.lastErr = fmt.Errorf("templates / data centers not loaded yet — try again in a moment")
+			return nil
+		}
+		// Provision an already-purchased VM: template → data center → password.
+		m.setupVMID = m.current.ID
+		m.purchaseItem = hostinger.CatalogItem{}
+		m.purchasePriceID = ""
+		m.purchaseSetup = hostinger.VMSetup{}
+		m.pickerPurpose = pickPurchaseTemplate
+		m.populateTemplatePicker()
+		m.templatePicker.Title = "Select OS template"
+		m.templatePicker.ResetSelected()
+		m.prevScrn = m.screen
+		m.screen = screenTemplatePicker
+		return nil
 	case "set-password":
 		m.gotoInput(inpRootPassword, "New root password (min 12)", "", true)
+		return nil
+	case "set-panel-password":
+		m.gotoInput(inpPanelPassword, "New panel password (min 8)", "", true)
 		return nil
 	case "set-hostname":
 		m.gotoInput(inpHostname, "New hostname", m.current.Hostname, false)
@@ -1554,6 +2219,17 @@ func (m *Model) runMenuItem(key string) []tea.Cmd {
 		m.screen = screenDocker
 		m.busy = true
 		return []tea.Cmd{m.loadDockerCmd(m.current.ID)}
+	case "monarx":
+		m.prevScrn = m.screen
+		m.screen = screenMonarx
+		m.busy = true
+		return []tea.Cmd{m.loadMonarxCmd(m.current.ID)}
+	case "postinstall":
+		m.prevScrn = m.screen
+		m.screen = screenPostInstall
+		m.piEditing = false
+		m.busy = true
+		return []tea.Cmd{m.loadPostInstallCmd()}
 	}
 	return nil
 }
@@ -1603,6 +2279,14 @@ func (m Model) viewSnapshot() string {
 	return m.styles.Box.Width(w).Render(title + "\n\n" + strings.Join(rows, "\n"))
 }
 
+// sortBackups returns the list newest-first. Callers store the sorted slice so
+// that the view and the selection index refer to the same backup.
+func sortBackups(list []hostinger.Backup) []hostinger.Backup {
+	out := append([]hostinger.Backup(nil), list...)
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out
+}
+
 func (m *Model) updateBackups(msg tea.Msg) []tea.Cmd {
 	if km, ok := msg.(tea.KeyMsg); ok {
 		switch km.String() {
@@ -1637,10 +2321,8 @@ func (m Model) viewBackups() string {
 	if len(m.backups) == 0 {
 		return m.styles.Box.Width(w).Render(title + "\n\n(none)")
 	}
-	bs := append([]hostinger.Backup(nil), m.backups...)
-	sort.Slice(bs, func(i, j int) bool { return bs[i].CreatedAt.After(bs[j].CreatedAt) })
 	var rows []string
-	for i, b := range bs {
+	for i, b := range m.backups {
 		mark := "  "
 		if i == m.backupIdx {
 			mark = "→ "
@@ -1724,12 +2406,16 @@ func (m Model) viewMetrics() string {
 	}
 	uptime := time.Duration(mt.UptimeMS) * time.Millisecond
 
+	const spark = 40
 	lines := []string{
 		m.styles.Label.Render("CPU") + " " + bar(mt.CPUPercent, 30) + fmt.Sprintf("  %.1f%%", mt.CPUPercent),
+		sparkLine(m.styles, mt.CPUSeries, spark),
 		m.styles.Label.Render("Memory") + " " + bar(ramPct, 30) + fmt.Sprintf("  %s / %s", humanBytes(mt.RAMBytes), humanBytes(ramTotalBytes)),
+		sparkLine(m.styles, mt.RAMSeries, spark),
 		m.styles.Label.Render("Disk") + " " + bar(diskPct, 30) + fmt.Sprintf("  %s / %s", humanBytes(mt.DiskBytes), humanBytes(diskTotalBytes)),
-		m.styles.Label.Render("Net in") + " " + m.styles.Value.Render(humanBytes(mt.IncomingBytes)),
-		m.styles.Label.Render("Net out") + " " + m.styles.Value.Render(humanBytes(mt.OutgoingBytes)),
+		sparkLine(m.styles, mt.DiskSeries, spark),
+		m.styles.Label.Render("Net in") + " " + m.styles.Value.Render(humanBytes(mt.IncomingBytes)) + "  " + m.styles.Hint.Render(sparkline(mt.NetInSeries, spark)),
+		m.styles.Label.Render("Net out") + " " + m.styles.Value.Render(humanBytes(mt.OutgoingBytes)) + "  " + m.styles.Hint.Render(sparkline(mt.NetOutSeries, spark)),
 		m.styles.Label.Render("Uptime") + " " + m.styles.Value.Render(uptime.Truncate(time.Second).String()),
 	}
 	if !mt.LastSampleAt.IsZero() {
@@ -1846,14 +2532,14 @@ func (m *Model) commitInput(val string) []tea.Cmd {
 			return nil
 		}
 		m.busy = true
-		return []tea.Cmd{func() tea.Msg {
+		return []tea.Cmd{mutateThen(func() tea.Msg {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			if _, err := m.api.CreateFirewall(ctx, val); err != nil {
 				return errMsg{err: err}
 			}
 			return statusMsg("firewall group created: " + val)
-		}, m.loadFirewallsCmd()}
+		}, m.loadFirewallsCmd())}
 	case inpPubKeyName:
 		// First step: save the name, now ask for the key content.
 		m.pendingPKName = val
@@ -1867,6 +2553,57 @@ func (m *Model) commitInput(val string) []tea.Cmd {
 		}
 		m.pkInputs[1].Focus()
 		return nil
+	case inpPanelPassword:
+		m.screen = m.prevScrnOr(screenList)
+		if len(val) < 8 {
+			m.lastErr = fmt.Errorf("panel password must be at least 8 chars")
+			return nil
+		}
+		m.busy = true
+		return []tea.Cmd{func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer cancel()
+			if err := m.api.SetPanelPassword(ctx, id, val); err != nil {
+				return errMsg{err: err}
+			}
+			return actionDoneMsg{action: "set-panel-password", vmID: id}
+		}}
+	case inpPurchasePassword:
+		m.purchaseSetup.Password = val // blank = API generates a random password
+		if m.setupVMID != "" {
+			m.gotoConfirm(confirmPurchaseVM, fmt.Sprintf(
+				"Provision VM %s with template %s in dc=%d? This installs a fresh OS.",
+				m.setupVMID, m.pendingTemplateName, m.purchaseSetup.DataCenterID))
+		} else {
+			price := "?"
+			for _, p := range m.purchaseItem.Prices {
+				if p.ID == m.purchasePriceID {
+					price = formatCents(p.Price, p.Currency)
+				}
+			}
+			m.gotoConfirm(confirmPurchaseVM, fmt.Sprintf(
+				"PURCHASE %s (%s) — template %s, dc=%d.\nThis SPENDS REAL MONEY on your default payment method.",
+				m.purchaseItem.Name, price, m.pendingTemplateName, m.purchaseSetup.DataCenterID))
+		}
+		return nil
+	case inpDomainAvailability:
+		m.screen = screenDomains
+		name := strings.TrimSpace(val)
+		if name == "" {
+			return nil
+		}
+		api := m.api
+		m.busy = true
+		return []tea.Cmd{func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			list, err := api.CheckDomainAvailability(ctx, name,
+				[]string{"com", "net", "org", "io", "dev", "co"}, true)
+			if err != nil {
+				return errMsg{err: err}
+			}
+			return availabilityMsg{list: list}
+		}}
 	case inpSaveViewName:
 		m.screen = m.prevScrnOr(screenList)
 		if val == "" {
@@ -1957,7 +2694,7 @@ func (m *Model) updateViews(msg tea.Msg) []tea.Cmd {
 				for _, v := range m.cfg.SavedViews {
 					if v.Name == it.key {
 						m.statusLn = "applied view " + v.Name + " (filter: " + v.Filter + ")"
-						applySavedFilter(&m.list, m.vms, m.styles, v.Filter)
+						applySavedFilter(&m.list, m.vms, m.styles, v.Filter, m.selectedVMs)
 					}
 				}
 				m.screen = m.prevScrnOr(screenList)
@@ -1983,66 +2720,80 @@ func (m *Model) updateViews(msg tea.Msg) []tea.Cmd {
 	return []tea.Cmd{cmd}
 }
 
-func applySavedFilter(ls *list.Model, vms []hostinger.VM, st styles, filter string) {
+func applySavedFilter(ls *list.Model, vms []hostinger.VM, st styles, filter string, marked map[string]bool) {
 	filter = strings.ToLower(strings.TrimSpace(filter))
 	items := make([]list.Item, 0, len(vms))
 	for _, vm := range vms {
 		hay := strings.ToLower(vm.Hostname + " " + vm.ID + " " + vm.IP + " " + vm.Region + " " + vm.Plan + " " + vm.State)
 		if filter == "" || strings.Contains(hay, filter) {
-			items = append(items, item{vm: vm, styles: st})
+			items = append(items, item{vm: vm, styles: st, marked: marked[vm.ID]})
 		}
 	}
 	ls.SetItems(items)
 }
 
+// sshArgs builds the ssh/mosh command line for a VM. It returns the binary,
+// its arguments, and an error when there is nothing to connect to.
+func (m Model) sshArgs(vm hostinger.VM) (string, []string, error) {
+	target := vm.IP
+	if target == "" && vm.Hostname != "" {
+		target = vm.Hostname
+	}
+	if target == "" {
+		return "", nil, fmt.Errorf("no IP/hostname available to ssh")
+	}
+
+	opts := m.cfg.SSHFor(vm.ID, vm.Hostname)
+	user := opts.User
+	if user == "" {
+		user = "root"
+	}
+
+	bin := "ssh"
+	if opts.UseMosh {
+		bin = "mosh"
+	}
+	args := []string{}
+	if opts.Port > 0 && bin == "ssh" {
+		args = append(args, "-p", strconv.Itoa(opts.Port))
+	}
+	if opts.Port > 0 && bin == "mosh" {
+		args = append(args, "--ssh", fmt.Sprintf("ssh -p %d", opts.Port))
+	}
+	if opts.IdentityFile != "" {
+		args = append(args, "-i", opts.IdentityFile)
+	}
+	if opts.JumpHost != "" && bin == "ssh" {
+		args = append(args, "-J", opts.JumpHost)
+	}
+	args = append(args, opts.ExtraArgs...)
+	args = append(args, fmt.Sprintf("%s@%s", user, target))
+	return bin, args, nil
+}
+
+// sshCmd hands the terminal over to ssh/mosh. It must go through
+// tea.ExecProcess: Bubble Tea owns the alt screen and the stdin reader, so a
+// bare exec.Cmd would fight the TUI for the terminal instead of giving the
+// user an interactive session.
 func (m Model) sshCmd(vm hostinger.VM) tea.Cmd {
-	return func() tea.Msg {
-		target := vm.IP
-		if target == "" && vm.Hostname != "" {
-			target = vm.Hostname
-		}
-		if target == "" {
-			return errMsg{err: fmt.Errorf("no IP/hostname available to ssh")}
-		}
-
-		opts := m.cfg.SSHFor(vm.ID, vm.Hostname)
-		user := opts.User
-		if user == "" {
-			user = "root"
-		}
-
-		bin := "ssh"
-		if opts.UseMosh {
-			bin = "mosh"
-		}
-		if _, err := exec.LookPath(bin); err != nil {
+	bin, args, err := m.sshArgs(vm)
+	if err != nil {
+		return func() tea.Msg { return errMsg{err: err} }
+	}
+	if _, err := exec.LookPath(bin); err != nil {
+		return func() tea.Msg {
 			return errMsg{err: fmt.Errorf("%s not found in PATH; install openssh-client", bin)}
 		}
-		args := []string{}
-		if opts.Port > 0 && bin == "ssh" {
-			args = append(args, "-p", strconv.Itoa(opts.Port))
-		}
-		if opts.Port > 0 && bin == "mosh" {
-			args = append(args, "--ssh", fmt.Sprintf("ssh -p %d", opts.Port))
-		}
-		if opts.IdentityFile != "" {
-			args = append(args, "-i", opts.IdentityFile)
-		}
-		if opts.JumpHost != "" && bin == "ssh" {
-			args = append(args, "-J", opts.JumpHost)
-		}
-		args = append(args, opts.ExtraArgs...)
-		args = append(args, fmt.Sprintf("%s@%s", user, target))
-
-		cmd := exec.Command(bin, args...)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
+	}
+	vmID := vm.ID
+	// Stdin/stdout are deliberately left unset — ExecProcess wires them to the
+	// program's own terminal after releasing it.
+	return tea.ExecProcess(exec.Command(bin, args...), func(err error) tea.Msg {
+		if err != nil {
 			return errMsg{err: err}
 		}
-		return actionDoneMsg{action: "ssh-exited", vmID: vm.ID}
-	}
+		return actionDoneMsg{action: "ssh-exited", vmID: vmID}
+	})
 }
 
 func (m Model) prevScrnOr(def screen) screen {
@@ -2123,6 +2874,53 @@ func (m Model) dcName(id int) string {
 		return ""
 	}
 	return strconv.Itoa(id)
+}
+
+// sparkline renders a series as a single line of Unicode block characters,
+// scaled to its own min/max. Returns "" for an empty series.
+func sparkline(pts []hostinger.MetricPoint, width int) string {
+	if len(pts) == 0 || width <= 0 {
+		return ""
+	}
+	// Take the most recent `width` samples.
+	if len(pts) > width {
+		pts = pts[len(pts)-width:]
+	}
+	lo, hi := pts[0].V, pts[0].V
+	for _, p := range pts {
+		if p.V < lo {
+			lo = p.V
+		}
+		if p.V > hi {
+			hi = p.V
+		}
+	}
+	blocks := []rune("▁▂▃▄▅▆▇█")
+	span := hi - lo
+	var b strings.Builder
+	for _, p := range pts {
+		idx := 0
+		if span > 0 {
+			idx = int((p.V - lo) / span * float64(len(blocks)-1))
+		}
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(blocks) {
+			idx = len(blocks) - 1
+		}
+		b.WriteRune(blocks[idx])
+	}
+	return b.String()
+}
+
+// sparkLine renders an indented, faintly-styled sparkline aligned under a bar.
+func sparkLine(st styles, pts []hostinger.MetricPoint, width int) string {
+	s := sparkline(pts, width)
+	if s == "" {
+		return st.Hint.Render("               (no history)")
+	}
+	return "               " + st.Hint.Render(s)
 }
 
 func bar(pct float64, width int) string {
